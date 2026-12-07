@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f766e">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="FitTrack">
+  <title>FitTrack</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header id="top">
+    <div id="profiles" class="profiles"></div>
+    <div id="datebar" class="datebar"></div>
+  </header>
+
+  <main id="main" aria-live="polite"></main>
+
+  <button id="fab" class="fab" data-act="quickMenu" aria-label="Add">+</button>
+
+  <nav id="nav" class="nav">
+    <button data-view="today"><span>🏠</span>Today</button>
+    <button data-view="food"><span>🍽️</span>Food</button>
+    <button data-view="exercise"><span>🥾</span>Move</button>
+    <button data-view="weight"><span>⚖️</span>Weight</button>
+    <button data-view="more"><span>☰</span>More</button>
+  </nav>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="db.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
