@@ -1,7 +1,7 @@
 {
-  "name": "FitTrack – Food & Exercise",
+  "name": "FitTrack – Calories, Protein & Lifts",
   "short_name": "FitTrack",
-  "description": "Simple food, exercise, weight and water tracker.",
+  "description": "Quick calorie and protein log, workout tracker, weight and water.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

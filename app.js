@@ -1,5 +1,5 @@
 'use strict';
-/* FitTrack: food, exercise, weight and water tracker. Plain JavaScript, no build step.
+/* FitTrack: quick calorie + protein log, workouts, weight and water. Plain JavaScript, no build step.
    Data lives in IndexedDB on this device (see db.js). */
 
 // ---------- Small helpers ----------
@@ -28,7 +28,16 @@ const DEFAULT_PROFILES = [
   { id: 'p1', name: 'Me', color: '#0d9488', goals: { calMin: 2000, calMax: 2300, protein: 180, carbsMax: 100, waterOz: 96 } },
   { id: 'p2', name: 'Son', color: '#6366f1', goals: { calMin: 2200, calMax: 2800, protein: 120, carbsMax: 300, waterOz: 80 } },
 ];
-const DEFAULT_SETTINGS = { usdaKey: '', bumpPct: 50 };
+const DEFAULT_SETTINGS = { usdaKey: '', bumpPct: 50, restSec: 90 };
+
+// Workout builder
+const COMMON_LIFTS = ['Bench Press', 'Squat', 'Deadlift', 'Overhead Press', 'Barbell Row', 'Pull-ups', 'Lat Pulldown', 'Incline DB Press',
+  'Romanian Deadlift', 'Leg Press', 'Lunges', 'Dumbbell Curl', 'Tricep Pushdown', 'Lateral Raise', 'Dips', 'Calf Raise', 'Plank'];
+const STARTER_WORKOUTS = [
+  { name: 'Push', exercises: [['Bench Press', 4, 8], ['Overhead Press', 3, 8], ['Incline DB Press', 3, 10], ['Lateral Raise', 3, 12], ['Tricep Pushdown', 3, 12]] },
+  { name: 'Pull', exercises: [['Deadlift', 3, 5], ['Pull-ups', 3, 8], ['Barbell Row', 3, 8], ['Lat Pulldown', 3, 10], ['Dumbbell Curl', 3, 12]] },
+  { name: 'Legs', exercises: [['Squat', 4, 6], ['Romanian Deadlift', 3, 8], ['Leg Press', 3, 10], ['Lunges', 3, 10], ['Calf Raise', 3, 15]] },
+];
 
 // ---------- Dates ----------
 const z2 = n => String(n).padStart(2, '0');
@@ -43,6 +52,7 @@ function prettyDate(s) {
   if (s === addDays(t, -1)) return 'Yesterday';
   return parseDay(s).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
 }
+const weekStart = s => addDays(s, -((parseDay(s).getDay() + 6) % 7)); // weeks run Monday to Sunday
 const shortDate = s => parseDay(s).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 const timeStr = ts => new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 function guessMeal() { const h = new Date().getHours(); return h < 10 ? 'Breakfast' : h < 15 ? 'Lunch' : h < 21 ? 'Dinner' : 'Snack'; }
@@ -60,7 +70,7 @@ function amountText(e) {
 // ---------- App state ----------
 const state = {
   profiles: [], pid: null, date: todayStr(), view: 'today', settings: { ...DEFAULT_SETTINGS },
-  foodTab: 'tiles', q: '', weightRange: 90,
+  foodTab: 'tiles', q: '', weightRange: 90, sessionId: null,
 };
 const prof = () => state.profiles.find(p => p.id === state.pid) || state.profiles[0];
 const tmpFoods = new Map(); // foods shown on screen, looked up by data-key
@@ -89,14 +99,16 @@ async function init() {
 }
 
 // ---------- Rendering ----------
-const VIEWS = { today: viewToday, food: viewFood, exercise: viewExercise, weight: viewWeight, more: viewMore, recap: viewRecap, family: viewFamily };
-const NAV_OF = { recap: 'more', family: 'more' };
+const VIEWS = { today: viewToday, week: viewWeek, train: viewTrain, weight: viewWeight, more: viewMore, family: viewFamily, session: viewSession,
+  food: viewFood, // optional food search, reached from More
+  recap: viewWeek, exercise: viewTrain }; // old names
+const NAV_OF = { recap: 'week', family: 'week', food: 'more', session: 'train', exercise: 'train' };
 
 async function render() {
   const tok = ++renderTok;
   renderHeader();
   $$('#nav button').forEach(b => b.classList.toggle('on', b.dataset.view === (NAV_OF[state.view] || state.view)));
-  $('#fab').hidden = ['more', 'family'].includes(state.view);
+  $('#fab').hidden = ['more', 'family', 'session'].includes(state.view);
   const old = objectUrls; objectUrls = [];
   const html = await VIEWS[state.view]();
   if (tok !== renderTok) return;
@@ -109,14 +121,16 @@ const afterRender = {};
 function renderHeader() {
   $('#profiles').innerHTML = state.profiles.map(p =>
     `<button data-act="profile" data-id="${p.id}" class="${p.id === state.pid ? 'on' : ''}" style="--pc:${esc(p.color)}">${esc(p.name)}</button>`).join('');
-  const showDate = ['today', 'food', 'exercise', 'recap'].includes(state.view);
+  const showDate = ['today', 'food', 'train', 'exercise', 'week', 'recap'].includes(state.view);
   const db = $('#datebar');
   db.classList.toggle('hide', !showDate);
   if (!showDate) return;
-  const label = state.view === 'recap'
-    ? `Week of ${shortDate(addDays(state.date, -6))} – ${shortDate(state.date)}`
+  const isWeek = state.view === 'week' || state.view === 'recap';
+  const ws = weekStart(state.date);
+  const label = isWeek
+    ? (ws === weekStart(todayStr()) ? 'This week' : `${shortDate(ws)} – ${shortDate(addDays(ws, 6))}`)
     : prettyDate(state.date);
-  const isToday = state.date >= todayStr();
+  const isToday = isWeek ? ws >= weekStart(todayStr()) : state.date >= todayStr();
   db.innerHTML = `<button data-act="day" data-d="-1" aria-label="Previous">‹</button>
     <button class="label" data-act="today">${label}</button>
     <button data-act="day" data-d="1" aria-label="Next" ${isToday ? 'style="opacity:.25" disabled' : ''}>›</button>`;
@@ -129,13 +143,13 @@ function bar(val, max, cls = '', markPct) {
 
 // ---------- Day summaries ----------
 async function daySummary(pid, date) {
-  const [foods, ex, water] = await Promise.all([DB.byDay('foodLog', pid, date), DB.byDay('exercise', pid, date), DB.byDay('water', pid, date)]);
+  const [foods, ex, water, lifts] = await Promise.all([DB.byDay('foodLog', pid, date), DB.byDay('exercise', pid, date), DB.byDay('water', pid, date), DB.byDay('lifts', pid, date)]);
   const t = sumN(foods);
   const burned = ex.reduce((a, e) => a + (e.calories || 0), 0);
   const minutes = ex.reduce((a, e) => a + (e.minutes || 0), 0);
   const oz = water.reduce((a, w) => a + (w.oz || 0), 0);
   const bump = Math.round((burned * (state.settings.bumpPct ?? 50) / 100) / 10) * 10;
-  return { foods, ex, water, t, burned, minutes, oz, bump };
+  return { foods, ex, water, lifts, t, burned, minutes, oz, bump };
 }
 function goalsFor(p, bump) {
   const g = p.goals;
@@ -186,7 +200,7 @@ function coachLine(p, s, g, proteinStreak) {
     if (!isToday) return ['📅', 'Nothing logged this day.'];
     if (s.bump) return ['🔥', `${hike ? 'Hike' : 'Workout'} done, nice! You've earned ${s.bump} extra calories today.`];
     return h < 11 ? ['☀️', `Good morning, ${p.name}! A protein-packed breakfast makes ${g.protein} g easy.`]
-                  : ['👋', 'Nothing logged yet today. Tap + to add your first meal.'];
+                  : ['👋', 'Nothing logged yet today. Type your first calories above.'];
   }
   if (t.cal > g.calMax) return ['🌙', `${fmt(t.cal - g.calMax)} cal over today's range. No stress, tomorrow's a fresh start.${water}`];
   if (t.c > g.carbsMax) return ['🥩', `Carbs are ${r0(t.c - g.carbsMax)} g past your limit. Meat, eggs and veggies for the rest of the day.${water}`];
@@ -203,6 +217,7 @@ function coachLine(p, s, g, proteinStreak) {
 }
 
 // ---------- TODAY ----------
+// Food is just calories + protein typed in by hand. Old entries from food search still show and count.
 async function viewToday() {
   const p = prof();
   const s = await daySummary(p.id, state.date);
@@ -211,46 +226,55 @@ async function viewToday() {
   const ps = streaks(pByDay, p.goals.protein);
   const [ci, ct] = coachLine(p, s, g, ps.current);
   const { t } = s;
+  const left = g.calMax - t.cal;
   const calCls = t.cal > g.calMax ? 'over' : t.cal >= g.calMin ? 'good' : '';
-  const calNote = t.cal > g.calMax ? `${fmt(t.cal - g.calMax)} over` : t.cal >= g.calMin ? 'In range ✓' : `${fmt(g.calMin - t.cal)} to go`;
-  const tiles = await topFoods(p.id, 8);
+  const protLeft = Math.max(0, g.protein - t.p);
+  const chips = await quickChips(p.id);
 
-  let meals = '';
-  for (const m of MEALS) {
-    const list = s.foods.filter(e => e.meal === m).sort((a, b) => a.ts - b.ts);
-    if (!list.length) continue;
-    const tot = sumN(list);
-    const rows = [];
-    for (const e of list) {
-      let img = '';
-      if (e.photoId) { const ph = await DB.get('photos', e.photoId); if (ph?.blob) { const u = URL.createObjectURL(ph.blob); objectUrls.push(u); img = `<img class="thumb" src="${u}" alt="">`; } }
-      rows.push(`<div class="row" data-act="editEntry" data-id="${e.id}">${img}
-        <div class="row-main"><div class="row-title">${esc(e.name)}</div><div class="row-sub">${esc(amountText(e))} · ${r0(e.n.p)}p ${r0(e.n.c)}c ${r0(e.n.f)}f</div></div>
-        <div class="row-val">${fmt(e.n.cal)}</div></div>`);
-    }
-    meals += `<div class="list"><div class="list-head"><span>${m}</span><span>${fmt(tot.cal)} cal · ${r0(tot.p)} g protein</span></div>${rows.join('')}</div>`;
+  const entries = [...s.foods].sort((a, b) => a.ts - b.ts);
+  const rows = [];
+  for (const e of entries) {
+    let img = '';
+    if (e.photoId) { const ph = await DB.get('photos', e.photoId); if (ph?.blob) { const u = URL.createObjectURL(ph.blob); objectUrls.push(u); img = `<img class="thumb" src="${u}" alt="">`; } }
+    rows.push(`<div class="row" data-act="editEntry" data-id="${e.id}">${img}
+      <div class="row-main"><div class="row-title">${esc(entryName(e))}</div><div class="row-sub">${timeStr(e.ts)}${e.source === 'quick' ? '' : ' · ' + esc(amountText(e))}</div></div>
+      <div class="row-val">${fmt(e.n.cal)}<span class="muted small"> cal</span><div class="pval">${r0(e.n.p)} g</div></div></div>`);
   }
 
-  const exRows = s.ex.map(e => `<div class="row" data-act="editExercise" data-id="${e.id}"><span style="font-size:24px">${exIcon(e.type)}</span>
-    <div class="row-main"><div class="row-title">${esc(e.type)} · ${r0(e.minutes)} min</div><div class="row-sub">${exSub(e)}</div></div>
-    <div class="row-val">${fmt(e.calories)} cal</div></div>`).join('');
+  const training = [
+    ...s.lifts.map(l => `<div class="row" data-act="openSession" data-id="${l.id}"><span style="font-size:24px">🏋️</span>
+      <div class="row-main"><div class="row-title">${esc(l.name)}${l.finishedAt ? '' : ' <span class="bump">in progress</span>'}</div><div class="row-sub">${liftSummary(l)}</div></div><span class="muted">›</span></div>`),
+    ...s.ex.map(e => `<div class="row" data-act="editExercise" data-id="${e.id}"><span style="font-size:24px">${exIcon(e.type)}</span>
+      <div class="row-main"><div class="row-title">${esc(e.type)} · ${r0(e.minutes)} min</div><div class="row-sub">${exSub(e)}</div></div>
+      <div class="row-val">${fmt(e.calories)} cal</div></div>`),
+  ].join('');
 
   const waterGoal = p.goals.waterOz || 0;
   return `
-  <div class="coach"><span>${ci}</span><span>${esc(ct)}</span></div>
-  <div class="card">
-    <div class="row-flex"><div class="grow"><div class="big">${fmt(t.cal)}</div>
-      <div class="muted small">of ${fmt(g.calMin)}–${fmt(g.calMax)} cal${s.bump ? `<span class="bump">+${s.bump} workout</span>` : ''}</div></div>
-      <div style="text-align:right;font-weight:700">${calNote}${s.burned ? `<div class="muted small">🔥 ${fmt(s.burned)} burned</div>` : ''}</div></div>
-    <div class="spacer"></div>${bar(t.cal, g.calMax, calCls, (g.calMin / g.calMax) * 100)}
-    <div class="goal-line"><span>Protein</span><span class="muted">${r0(t.p)} / ${g.protein} g</span></div>
+  <div class="card hero">
+    <div class="row-flex"><div class="grow">
+      <div class="big ${left < 0 ? 'bad' : ''}">${fmt(Math.abs(left))}</div>
+      <div class="muted small">${left < 0 ? 'calories over' : 'calories left'} · goal ${fmt(g.calMin)}–${fmt(g.calMax)}${s.bump ? `<span class="bump">+${s.bump} workout</span>` : ''}</div></div>
+      <div class="hero-side"><div class="big2 ${protLeft ? '' : 'good'}">${protLeft ? r0(protLeft) + ' g' : '✓'}</div><div class="muted small">${protLeft ? 'protein to go' : 'protein hit'}</div></div></div>
+    <div class="goal-line"><span>Eaten ${fmt(t.cal)} cal</span><span class="muted">${t.cal >= g.calMin && t.cal <= g.calMax ? 'In range ✓' : t.cal < g.calMin ? `${fmt(g.calMin - t.cal)} to reach ${fmt(g.calMin)}` : ''}</span></div>
+    ${bar(t.cal, g.calMax, calCls, (g.calMin / g.calMax) * 100)}
+    <div class="goal-line"><span>Protein ${r0(t.p)} g</span><span class="muted">goal ${g.protein} g</span></div>
     ${bar(t.p, g.protein, t.p >= g.protein ? 'good' : '')}
-    <div class="goal-line"><span>Carbs <span class="muted small">(limit)</span></span><span class="muted">${r0(t.c)} / ${g.carbsMax} g</span></div>
-    ${bar(t.c, g.carbsMax, t.c > g.carbsMax ? 'over' : t.c > g.carbsMax * .85 ? 'warn' : '')}
-    <div class="minis"><div class="mini"><b>${r0(t.f)} g</b><span>Fat</span></div><div class="mini"><b>${r0(t.fib)} g</b><span>Fiber</span></div><div class="mini"><b>${fmt(t.na)}</b><span>Sodium mg</span></div></div>
   </div>
 
-  ${tiles.length ? `<h2>Quick add</h2><div class="hscroll">${tiles.map(tileHtml).join('')}</div>` : ''}
+  <form class="card qa" id="qa" autocomplete="off">
+    <div class="qa-row">
+      <label><span>Calories</span><input id="qa-cal" inputmode="numeric" enterkeyhint="next" placeholder="0"></label>
+      <label><span>Protein g</span><input id="qa-p" inputmode="numeric" enterkeyhint="done" placeholder="0"></label>
+      <button class="btn primary qa-add" type="submit" aria-label="Add">Add</button>
+    </div>
+    <input class="inp qa-name" id="qa-name" placeholder="What was it? (optional)" enterkeyhint="done" maxlength="40">
+    ${chips.length ? `<div class="hscroll qa-chips">${chips.map(c => `<button type="button" class="tile" data-act="chipLog" data-name="${esc(c.name)}" data-cal="${c.cal}" data-p="${c.p}"><b>${esc(c.name)}</b><span>${fmt(c.cal)} cal · ${r0(c.p)} g</span></button>`).join('')}</div>` : ''}
+  </form>
+  <div class="coach"><span>${ci}</span><span>${esc(ct)}</span></div>
+
+  <h2>${state.date === todayStr() ? 'Today' : prettyDate(state.date)} · ${fmt(t.cal)} cal · ${r0(t.p)} g protein</h2>
+  ${rows.length ? `<div class="list">${rows.join('')}</div>` : `<div class="card empty">Nothing logged ${state.date === todayStr() ? 'yet today' : 'this day'}. Type calories and protein above and tap Add.</div>`}
 
   <div class="card">
     <div class="row-flex"><div class="grow"><b>💧 Water</b></div><div class="muted">${r0(s.oz)} / ${waterGoal} oz</div></div>
@@ -259,11 +283,62 @@ async function viewToday() {
       <button class="btn" data-act="water" data-oz="24">+24 oz</button><button class="btn" data-act="waterUndo" aria-label="Undo">↶</button></div>
   </div>
 
-  ${s.ex.length ? `<h2>Exercise</h2><div class="list">${exRows}</div>` : ''}
-  <h2>Meals</h2>
-  ${meals || `<div class="card empty">No food logged ${state.date === todayStr() ? 'yet today' : 'this day'}.<div class="spacer"></div><button class="btn primary" data-act="go" data-view="food">Add food</button></div>`}
-  <div class="btn-row"><button class="btn" data-act="go" data-view="recap">📊 Weekly recap</button><button class="btn" data-act="go" data-view="family">👨‍👦 Family</button></div>`;
+  ${training ? `<h2>Training</h2><div class="list">${training}</div>` : ''}
+  <div class="btn-row"><button class="btn" data-act="go" data-view="week">📅 This week</button><button class="btn" data-act="go" data-view="train">🏋️ Workouts</button></div>`;
 }
+afterRender.today = () => {
+  const f = $('#qa'); if (!f) return;
+  const cal = $('#qa-cal'), pr = $('#qa-p');
+  cal.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); pr.focus(); } });
+  f.addEventListener('submit', e => { e.preventDefault(); quickAdd(); });
+};
+const entryName = e => e.name || 'Quick add';
+// "250+180" in a box adds up, handy when copying numbers off two labels.
+const sumExpr = v => String(v || '').split('+').reduce((a, x) => a + num(x), 0);
+async function addQuickEntry(name, cal, p) {
+  const e = {
+    id: uid(), profileId: state.pid, date: state.date, ts: Date.now(), meal: guessMeal(),
+    name: name || '', brand: '', source: 'quick', unit: 'quick', qty: 1, grams: 0,
+    n: { ...zeroN(), cal, p },
+  };
+  await DB.put('foodLog', e);
+  navigator.vibrate?.(20);
+  toast(`Added ${fmt(cal)} cal · ${r0(p)} g protein`, async () => { await DB.del('foodLog', e.id); render(); });
+  render();
+}
+async function quickAdd() {
+  const cal = sumExpr($('#qa-cal').value), p = sumExpr($('#qa-p').value);
+  if (!(cal > 0) && !(p > 0)) { toast('Type calories (and protein) first.'); $('#qa-cal').focus(); return; }
+  await addQuickEntry($('#qa-name').value.trim(), r0(cal), r0(p));
+}
+// Named quick entries you've typed before become one-tap chips, most used first.
+async function quickChips(pid, limit = 10) {
+  const since = addDays(todayStr(), -120);
+  const all = (await DB.byProfile('foodLog', pid)).filter(e => e.source === 'quick' && e.name && e.date >= since).sort((a, b) => b.ts - a.ts);
+  const m = new Map();
+  for (const e of all) {
+    const k = e.name.toLowerCase();
+    if (!m.has(k)) m.set(k, { name: e.name, cal: r0(e.n.cal), p: r0(e.n.p), count: 0, ts: e.ts });
+    m.get(k).count++;
+  }
+  return [...m.values()].sort((a, b) => b.count - a.count || b.ts - a.ts).slice(0, limit);
+}
+function openQuickEntry(e) {
+  const sh = openSheet(`<h3>Edit entry</h3><div class="sub">${prettyDate(e.date)} · ${timeStr(e.ts)}</div>
+    <div class="grid2"><label class="f"><span>Calories</span><input class="inp big-inp" id="qe-cal" inputmode="numeric" value="${r0(e.n.cal)}"></label>
+      <label class="f"><span>Protein (g)</span><input class="inp big-inp" id="qe-p" inputmode="numeric" value="${r0(e.n.p)}"></label></div>
+    <label class="f"><span>Name (optional)</span><input class="inp" id="qe-name" value="${esc(e.name || '')}" maxlength="40"></label>
+    <div class="sheet-actions"><div class="btn-row"><button class="btn danger" data-s="del" style="flex:0 0 auto">Delete</button><button class="btn primary" data-s="save">Save</button></div></div>`);
+  sh.addEventListener('click', async ev => {
+    const a = ev.target.closest('[data-s]')?.dataset.s;
+    if (a === 'del') { await DB.del('foodLog', e.id); closeSheet(); toast('Entry deleted', async () => { await DB.put('foodLog', e); render(); }); render(); }
+    if (a === 'save') {
+      await DB.put('foodLog', { ...e, name: $('#qe-name', sh).value.trim(), n: { ...zeroN(), ...e.n, cal: r0(sumExpr($('#qe-cal', sh).value)), p: r0(sumExpr($('#qe-p', sh).value)) } });
+      closeSheet(); toast('Saved'); render();
+    }
+  });
+}
+
 function exSub(e) {
   const bits = [];
   if (e.avgHr) bits.push(`♥ ${r0(e.avgHr)} bpm`);
@@ -277,7 +352,7 @@ function foodFromEntry(e) {
   return { id: e.foodId || ('entry:' + e.id), name: e.name, brand: e.brand, per100: e.per100, servingG: e.servingG, servingLabel: e.servingLabel, source: e.source };
 }
 async function recentFoods(pid, limit = 30) {
-  const all = (await DB.byProfile('foodLog', pid)).sort((a, b) => b.ts - a.ts);
+  const all = (await DB.byProfile('foodLog', pid)).filter(e => e.per100).sort((a, b) => b.ts - a.ts);
   const seen = new Set(), out = [];
   for (const e of all) {
     const k = e.foodId || (e.name + '|' + (e.brand || ''));
@@ -290,7 +365,7 @@ async function recentFoods(pid, limit = 30) {
 }
 async function topFoods(pid, limit = 8) {
   const since = addDays(todayStr(), -90);
-  const all = (await DB.byProfile('foodLog', pid)).filter(e => e.date >= since).sort((a, b) => b.ts - a.ts);
+  const all = (await DB.byProfile('foodLog', pid)).filter(e => e.per100 && e.date >= since).sort((a, b) => b.ts - a.ts);
   const m = new Map();
   for (const e of all) {
     const k = e.foodId || (e.name + '|' + (e.brand || ''));
@@ -319,7 +394,8 @@ function foodRow(food, last, { quick = true } = {}) {
 
 // ---------- FOOD view ----------
 async function viewFood() {
-  return `<div class="search"><input id="q" type="search" placeholder="Search foods…" enterkeyhint="search" autocomplete="off" value="${esc(state.q)}">
+  return `<p class="muted small" style="margin:4px 4px 10px">Optional extra. Most days, just type calories and protein on the Today screen. <a href="#" data-act="go" data-view="today">Back to Today</a></p>
+    <div class="search"><input id="q" type="search" placeholder="Search foods…" enterkeyhint="search" autocomplete="off" value="${esc(state.q)}">
     <button data-act="scan" aria-label="Scan barcode">▥</button></div><div id="foodBody">${await foodBody()}</div>`;
 }
 afterRender.food = () => {
@@ -774,24 +850,327 @@ async function lookupBarcode(code) {
   sh.addEventListener('click', ev => { if (ev.target.closest('[data-s="new"]')) openCustomFood(null, { barcode: code }); });
 }
 
-// ---------- EXERCISE ----------
-async function viewExercise() {
+// ---------- TRAIN: workout builder, lift tracking, cardio ----------
+// workouts store: { id, profileId, name, exercises: [{ name, sets, reps, lb }] }   (a saved plan)
+// lifts store:    { id, profileId, date, ts, startedAt, finishedAt, workoutId, name, exercises: [{ name, sets: [{ lb, reps, done }] }] }
+const liftKey = n => String(n || '').trim().toLowerCase();
+const e1rm = s => s.reps > 0 ? (s.lb > 0 ? s.lb * (1 + (s.reps - 1) / 30) : s.reps) : 0; // estimated 1-rep max (reps for bodyweight moves)
+const setText = s => s.lb > 0 ? `${r1(s.lb)}×${r0(s.reps)}` : `${r0(s.reps)} reps`;
+const doneSets = x => x.sets.filter(s => s.done && s.reps > 0);
+function liftSummary(l) {
+  const sets = l.exercises.reduce((a, x) => a + doneSets(x).length, 0);
+  const vol = l.exercises.reduce((a, x) => a + doneSets(x).reduce((b, s) => b + (s.lb || 0) * s.reps, 0), 0);
+  const mins = l.finishedAt ? Math.max(1, Math.round((l.finishedAt - l.startedAt) / 60000)) : null;
+  const n = l.exercises.length;
+  return [`${n} exercise${n === 1 ? '' : 's'}`, `${sets} set${sets === 1 ? '' : 's'}`, vol ? `${fmt(vol)} lb lifted` : '', mins ? `${mins} min` : ''].filter(Boolean).join(' · ');
+}
+async function myWorkouts(pid) { return (await DB.all('workouts')).filter(w => w.profileId === pid).sort((a, b) => (b.lastDone || 0) - (a.lastDone || 0) || a.name.localeCompare(b.name)); }
+async function myLifts(pid) { return (await DB.byProfile('lifts', pid)).sort((a, b) => b.ts - a.ts); }
+// Every past session of one exercise, newest first: [{ date, sets }]
+function exerciseHistory(lifts, name, skipId) {
+  const k = liftKey(name), out = [];
+  for (const l of lifts) {
+    if (l.id === skipId) continue;
+    for (const x of l.exercises) if (liftKey(x.name) === k) { const sets = doneSets(x); if (sets.length) out.push({ date: l.date, sets, lid: l.id }); }
+  }
+  return out;
+}
+const bestSet = sets => sets.reduce((b, s) => (e1rm(s) > e1rm(b || {}) ? s : b), null);
+
+async function viewTrain() {
   const p = prof();
-  const s = await daySummary(p.id, state.date);
+  const [plans, lifts, s] = await Promise.all([myWorkouts(p.id), myLifts(p.id), daySummary(p.id, state.date)]);
+  const active = lifts.find(l => !l.finishedAt);
+  const done = lifts.filter(l => l.finishedAt);
+  const wk = weekStart(todayStr());
+  const thisWeek = done.filter(l => l.date >= wk).length;
+
+  // Personal bests per exercise
+  const prs = new Map();
+  for (const l of done) for (const x of l.exercises) {
+    const b = bestSet(doneSets(x)); if (!b) continue;
+    const k = liftKey(x.name), cur = prs.get(k);
+    if (!cur) prs.set(k, { name: x.name, best: b, last: l.date, count: 1 });
+    else { cur.count++; if (e1rm(b) > e1rm(cur.best)) cur.best = b; if (l.date > cur.last) cur.last = l.date; }
+  }
+  const prList = [...prs.values()].sort((a, b) => b.last.localeCompare(a.last) || b.count - a.count);
+
   const all = (await DB.byProfile('exercise', p.id)).sort((a, b) => b.ts - a.ts);
   const seen = new Set(), recent = [];
-  for (const e of all) { const k = e.type + '|' + e.minutes; if (seen.has(k)) continue; seen.add(k); recent.push(e); if (recent.length >= 6) break; }
-  const rows = s.ex.map(e => `<div class="row" data-act="editExercise" data-id="${e.id}"><span style="font-size:24px">${exIcon(e.type)}</span>
+  for (const e of all) { const k = e.type + '|' + e.minutes; if (seen.has(k)) continue; seen.add(k); recent.push(e); if (recent.length >= 4) break; }
+  const cardioRows = s.ex.map(e => `<div class="row" data-act="editExercise" data-id="${e.id}"><span style="font-size:24px">${exIcon(e.type)}</span>
     <div class="row-main"><div class="row-title">${esc(e.type)} · ${r0(e.minutes)} min</div><div class="row-sub">${exSub(e)}</div></div><div class="row-val">${fmt(e.calories)} cal</div></div>`).join('');
+
   return `
-    <div class="card"><div class="row-flex"><div class="grow"><div class="big">${fmt(s.burned)}</div><div class="muted small">calories burned · ${r0(s.minutes)} min</div></div>
-      ${s.bump ? `<div style="text-align:right"><span class="bump">+${s.bump} cal to goal</span></div>` : ''}</div></div>
-    <button class="btn primary block" data-act="newExercise">+ Log exercise</button>
-    ${rows ? `<h2>${prettyDate(state.date)}</h2><div class="list">${rows}</div>` : ''}
-    ${recent.length ? `<h2>Log again</h2><div class="list">${recent.map(e => `<div class="row" data-act="againExercise" data-id="${e.id}"><span style="font-size:24px">${exIcon(e.type)}</span>
-      <div class="row-main"><div class="row-title">${esc(e.type)} · ${r0(e.minutes)} min</div><div class="row-sub">${fmt(e.calories)} cal${e.elevFt ? ` · ⛰ ${fmt(e.elevFt)} ft` : ''}</div></div><span class="quick" style="display:grid;place-items:center">+</span></div>`).join('')}</div>` : ''}
-    <p class="muted small center">Logging exercise adds ${state.settings.bumpPct}% of the calories burned to that day's calorie goal. Change it in More.</p>`;
+    ${active ? `<div class="card resume" data-act="openSession" data-id="${active.id}"><div class="row-flex"><span style="font-size:28px">⏱️</span>
+      <div class="grow"><b>${esc(active.name)} in progress</b><div class="muted small">Started ${timeStr(active.startedAt)} · ${liftSummary(active)}</div></div><span class="btn primary" style="height:44px">Resume</span></div></div>` : ''}
+    <div class="coach"><span>🏋️</span><span>${thisWeek ? `${thisWeek} workout${thisWeek > 1 ? 's' : ''} done this week. Keep it rolling!` : plans.length ? 'Pick a workout and hit Start.' : 'Build a workout once, then just tap Start each time.'}</span></div>
+    <h2>My workouts</h2>
+    ${plans.length ? `<div class="list">${plans.map(w => `<div class="row" data-act="editPlan" data-id="${w.id}">
+      <div class="row-main"><div class="row-title">${esc(w.name)}</div><div class="row-sub">${w.exercises.map(x => esc(x.name)).join(', ') || 'No exercises yet'}</div>
+      <div class="row-sub">${w.lastDone ? 'Last done ' + prettyDate(ymd(new Date(w.lastDone))).toLowerCase() : 'Not done yet'}</div></div>
+      <button class="btn primary start" data-act="startPlan" data-id="${w.id}">Start</button></div>`).join('')}</div>`
+      : `<div class="card empty">No workouts yet.<div class="spacer"></div><button class="btn" data-act="starterPlans">Add Push / Pull / Legs to start</button></div>`}
+    <div class="btn-row"><button class="btn" data-act="newPlan">＋ Build workout</button><button class="btn" data-act="startEmpty">⚡ Quick start</button></div>
+
+    ${prList.length ? `<h2>My lifts</h2><div class="list">${prList.slice(0, 20).map(x => `<div class="row" data-act="liftHistory" data-name="${esc(x.name)}">
+      <div class="row-main"><div class="row-title">${esc(x.name)}</div><div class="row-sub">Best ${setText(x.best)} · ${x.count} session${x.count > 1 ? 's' : ''} · last ${prettyDate(x.last).toLowerCase()}</div></div><span class="muted">›</span></div>`).join('')}</div>` : ''}
+
+    ${done.length ? `<h2>Recent workouts</h2><div class="list">${done.slice(0, 10).map(l => `<div class="row" data-act="openSession" data-id="${l.id}">
+      <div class="row-main"><div class="row-title">${esc(l.name)}</div><div class="row-sub">${prettyDate(l.date)} · ${liftSummary(l)}</div></div><span class="muted">›</span></div>`).join('')}</div>` : ''}
+
+    <h2>Cardio · ${prettyDate(state.date)}</h2>
+    ${cardioRows ? `<div class="list">${cardioRows}</div>` : ''}
+    <button class="btn block" data-act="newExercise">🥾 Log cardio (hike, walk, run…)</button>
+    ${recent.length ? `<div class="spacer"></div><div class="chips">${recent.map(e => `<button class="chip" data-act="againExercise" data-id="${e.id}">${exIcon(e.type)} ${esc(e.type)} ${r0(e.minutes)} min</button>`).join('')}</div>` : ''}
+    <p class="muted small center">Cardio adds ${state.settings.bumpPct}% of calories burned to that day's calorie goal. Change it in More.</p>`;
 }
+
+// ----- Workout plan builder -----
+async function openPlan(plan = null) {
+  const lifts = await myLifts(state.pid);
+  const known = [...new Set([...lifts.flatMap(l => l.exercises.map(x => x.name)), ...COMMON_LIFTS])];
+  let items = plan ? plan.exercises.map(x => ({ ...x })) : [];
+  const sh = openSheet(`
+    <h3>${plan ? 'Edit workout' : 'Build a workout'}</h3><div class="sub">Name it, add exercises, set your usual sets × reps.</div>
+    <label class="f"><span>Workout name</span><input class="inp" id="pl-name" value="${esc(plan?.name || '')}" placeholder="e.g. Upper body A" maxlength="40"></label>
+    <div id="pl-items"></div>
+    <div class="row-flex" style="margin:8px 0"><input class="inp grow" id="pl-new" list="pl-known" placeholder="Add exercise…" enterkeyhint="done" maxlength="40"><button class="btn primary" data-s="add" style="flex:none">Add</button></div>
+    <datalist id="pl-known">${known.map(n => `<option value="${esc(n)}">`).join('')}</datalist>
+    <div class="chips small-chips">${COMMON_LIFTS.map(n => `<button class="chip" data-s="pick" data-n="${esc(n)}">${esc(n)}</button>`).join('')}</div>
+    <div class="sheet-actions"><div class="btn-row">
+      ${plan ? `<button class="btn danger" data-s="del" style="flex:0 0 auto">Delete</button>` : ''}
+      <button class="btn primary" data-s="save">Save workout</button></div></div>`);
+  const draw = () => {
+    $('#pl-items', sh).innerHTML = items.length ? `<div class="list">${items.map((x, i) => `<div class="row plan-row">
+      <div class="row-main"><div class="row-title">${esc(x.name)}</div></div>
+      <input class="inp mini-inp" inputmode="numeric" data-i="${i}" data-k="sets" value="${x.sets}" aria-label="Sets"><span class="muted">×</span>
+      <input class="inp mini-inp" inputmode="numeric" data-i="${i}" data-k="reps" value="${x.reps}" aria-label="Reps">
+      <button class="icon-btn" data-s="up" data-i="${i}" aria-label="Move up">↑</button>
+      <button class="icon-btn bad" data-s="rm" data-i="${i}" aria-label="Remove">×</button></div>`).join('')}</div>
+      <p class="muted small" style="margin-top:-6px">Sets × reps. Weights are filled in from last time when you start.</p>` : `<p class="muted small">No exercises yet. Tap one below or type your own.</p>`;
+  };
+  const add = n => { n = String(n || '').trim(); if (!n) return; items.push({ name: n, sets: 3, reps: 10 }); draw(); };
+  sh.addEventListener('input', ev => { const i = ev.target.dataset.i; if (i != null) items[+i][ev.target.dataset.k] = r0(num(ev.target.value)); });
+  $('#pl-new', sh).addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); add(ev.target.value); ev.target.value = ''; } });
+  sh.addEventListener('click', async ev => {
+    const b = ev.target.closest('[data-s]'); if (!b) return;
+    const a = b.dataset.s;
+    if (a === 'add') { add($('#pl-new', sh).value); $('#pl-new', sh).value = ''; }
+    else if (a === 'pick') add(b.dataset.n);
+    else if (a === 'rm') { items.splice(+b.dataset.i, 1); draw(); }
+    else if (a === 'up') { const i = +b.dataset.i; if (i > 0) { [items[i - 1], items[i]] = [items[i], items[i - 1]]; draw(); } }
+    else if (a === 'del') { await DB.del('workouts', plan.id); closeSheet(); toast('Workout deleted', async () => { await DB.put('workouts', plan); render(); }); render(); }
+    else if (a === 'save') {
+      const name = $('#pl-name', sh).value.trim();
+      if (!name) { toast('Give the workout a name.'); $('#pl-name', sh).focus(); return; }
+      if (!items.length) { toast('Add at least one exercise.'); return; }
+      await DB.put('workouts', { ...(plan || {}), id: plan?.id || 'w:' + uid(), profileId: plan?.profileId || state.pid, name, exercises: items.map(x => ({ name: x.name, sets: Math.max(1, x.sets || 1), reps: x.reps || 0 })) });
+      closeSheet(); toast('Workout saved'); render();
+    }
+  });
+  draw();
+}
+async function addStarterPlans() {
+  for (const w of STARTER_WORKOUTS) await DB.put('workouts', { id: 'w:' + uid(), profileId: state.pid, name: w.name, exercises: w.exercises.map(([name, sets, reps]) => ({ name, sets, reps })) });
+  toast('Added Push, Pull and Legs. Tap one to change it.'); render();
+}
+
+// ----- Doing a workout -----
+async function startWorkout(plan = null) {
+  const lifts = await myLifts(state.pid);
+  const active = lifts.find(l => !l.finishedAt);
+  if (active) { toast('Finish or discard the workout in progress first.'); return openSession(active.id); }
+  const now = Date.now();
+  const l = {
+    id: uid(), profileId: state.pid, date: state.date, ts: now, startedAt: now, finishedAt: null, workoutId: plan?.id || null,
+    name: plan?.name || 'Workout',
+    exercises: (plan?.exercises || []).map(x => ({ name: x.name, target: { sets: x.sets, reps: x.reps }, sets: Array.from({ length: x.sets || 3 }, () => ({ lb: null, reps: null, done: false })) })),
+  };
+  await DB.put('lifts', l);
+  openSession(l.id);
+}
+function openSession(id) { state.sessionId = id; state.view = 'session'; window.scrollTo(0, 0); render(); }
+let curSession = null, saveTimer = null;
+const saveSession = (now = false) => { clearTimeout(saveTimer); const l = curSession; if (!l) return; if (now) return DB.put('lifts', l); saveTimer = setTimeout(() => DB.put('lifts', l), 400); };
+
+async function viewSession() {
+  const l = await DB.get('lifts', state.sessionId);
+  if (!l) { state.view = 'train'; return viewTrain(); }
+  curSession = l;
+  const history = await myLifts(l.profileId);
+  const ex = l.exercises.map((x, xi) => {
+    const prev = exerciseHistory(history, x.name, l.id)[0];
+    const best = bestSet(exerciseHistory(history, x.name, l.id).flatMap(h => h.sets));
+    const rows = x.sets.map((s, si) => {
+      const ph = prev?.sets[si] || prev?.sets.at(-1);
+      const above = x.sets[si - 1];
+      const phLb = ph?.lb || above?.lb || '', phReps = ph?.reps || x.target?.reps || above?.reps || '';
+      return `<div class="set-row ${s.done ? 'done' : ''}" data-x="${xi}" data-si="${si}">
+        <span class="set-n">${si + 1}</span>
+        <input class="set-in" inputmode="decimal" data-f="lb" value="${s.lb ?? ''}" placeholder="${phLb}" aria-label="Weight in pounds"><span class="muted small">lb</span>
+        <input class="set-in" inputmode="numeric" data-f="reps" value="${s.reps ?? ''}" placeholder="${phReps}" aria-label="Reps"><span class="muted small">reps</span>
+        <button class="check" data-act="setDone" data-x="${xi}" data-si="${si}" aria-label="Done">✓</button></div>`;
+    }).join('');
+    return `<div class="card ex-card">
+      <div class="row-flex"><div class="grow"><b class="ex-name">${esc(x.name)}</b>
+        <div class="muted small">${prev ? `Last time: ${prev.sets.map(setText).join(', ')}` : x.target ? `Plan: ${x.target.sets} × ${x.target.reps}` : 'First time, nice!'}${best ? ` · Best ${setText(best)}` : ''}</div></div>
+        <button class="icon-btn" data-act="exMenu" data-x="${xi}" aria-label="Exercise options">⋯</button></div>
+      <div class="sets">${rows}</div>
+      <div class="btn-row" style="margin-top:8px"><button class="btn small-btn" data-act="addSet" data-x="${xi}">＋ Set</button>${x.sets.length > 1 ? `<button class="btn small-btn" data-act="rmSet" data-x="${xi}">− Set</button>` : ''}</div>
+    </div>`;
+  }).join('');
+  const mins = Math.max(0, Math.round(((l.finishedAt || Date.now()) - l.startedAt) / 60000));
+  return `
+    <div class="card session-head">
+      <div class="row-flex"><button class="icon-btn" data-act="go" data-view="train" aria-label="Back">‹</button>
+        <input class="inp grow sess-name" id="sess-name" value="${esc(l.name)}" maxlength="40" aria-label="Workout name">
+        <div class="muted small" style="text-align:right;min-width:64px">${prettyDate(l.date)}<br>${l.finishedAt ? `${mins} min` : `<span id="sess-clock">${mins} min</span>`}</div></div>
+    </div>
+    ${ex || `<div class="card empty">Add your first exercise below.</div>`}
+    <button class="btn block" data-act="addExercise">＋ Add exercise</button>
+    <div class="spacer"></div>
+    ${l.finishedAt
+      ? `<div class="btn-row"><button class="btn danger" data-act="deleteSession" style="flex:0 0 auto">Delete</button><button class="btn primary" data-act="go" data-view="train">Done</button></div>`
+      : `<button class="btn primary block big-btn" data-act="finishSession">Finish workout 🎉</button><div class="spacer"></div><button class="btn danger block" data-act="deleteSession">Discard workout</button>`}
+    <p class="muted small center">Tap ✓ when a set is done. Empty boxes use last time's numbers (shown in grey).</p>`;
+}
+afterRender.session = () => {
+  const l = curSession; if (!l) return;
+  $('#sess-name')?.addEventListener('input', ev => { l.name = ev.target.value; saveSession(); });
+  $('#main').oninput = ev => {
+    const inp = ev.target.closest('.set-in'); if (!inp || !curSession) return;
+    const row = inp.closest('.set-row'); const s = l.exercises[+row.dataset.x].sets[+row.dataset.si];
+    s[inp.dataset.f] = inp.value === '' ? null : num(inp.value);
+    saveSession();
+  };
+  $$('.set-in').forEach(i => i.addEventListener('focus', () => i.select()));
+  const clock = $('#sess-clock');
+  if (clock) { const tick = () => { if (!document.body.contains(clock)) return; clock.textContent = `${Math.round((Date.now() - l.startedAt) / 60000)} min`; setTimeout(tick, 15000); }; setTimeout(tick, 15000); }
+};
+function toggleSetDone(xi, si) {
+  const l = curSession; const s = l.exercises[xi].sets[si];
+  const row = $(`.set-row[data-x="${xi}"][data-si="${si}"]`);
+  if (!s.done) {
+    // Empty boxes take last time's numbers, or the set above if this is a new exercise.
+    const [lbIn, repsIn] = $$('.set-in', row);
+    const above = l.exercises[xi].sets[si - 1];
+    const lbFill = lbIn.placeholder || above?.lb, repsFill = repsIn.placeholder || above?.reps;
+    if (s.lb == null && lbFill) { s.lb = num(lbFill); lbIn.value = s.lb; }
+    if (s.reps == null && repsFill) { s.reps = num(repsFill); repsIn.value = s.reps; }
+    if (!(s.reps > 0)) { toast('Type the reps first.'); repsIn.focus(); return; }
+    s.done = true; navigator.vibrate?.(30);
+    if (!l.finishedAt) startRest();
+  } else s.done = false;
+  row.classList.toggle('done', s.done);
+  saveSession();
+}
+let restTimer = null;
+function startRest() {
+  const sec = state.settings.restSec ?? 90; if (!sec) return;
+  const end = Date.now() + sec * 1000;
+  let el = $('#rest');
+  if (!el) { el = document.createElement('button'); el.id = 'rest'; el.className = 'rest'; el.onclick = stopRest; document.body.appendChild(el); }
+  clearInterval(restTimer);
+  const tick = () => {
+    const left = Math.ceil((end - Date.now()) / 1000);
+    if (left <= 0) { el.textContent = 'Rest done. Next set! 💪'; el.classList.add('go'); navigator.vibrate?.([120, 80, 120]); clearInterval(restTimer); setTimeout(stopRest, 4000); return; }
+    el.classList.remove('go');
+    el.textContent = `Rest ${Math.floor(left / 60)}:${z2(left % 60)} · tap to skip`;
+  };
+  tick(); restTimer = setInterval(tick, 500);
+}
+function stopRest() { clearInterval(restTimer); $('#rest')?.remove(); }
+
+async function pickExercise() {
+  const lifts = await myLifts(state.pid);
+  const known = [...new Set([...lifts.flatMap(l => l.exercises.map(x => x.name)), ...COMMON_LIFTS])];
+  const sh = openSheet(`<h3>Add exercise</h3><div class="sub">Pick one or type your own.</div>
+    <div class="row-flex" style="margin-bottom:10px"><input class="inp grow" id="px-new" placeholder="Exercise name" enterkeyhint="done" maxlength="40"><button class="btn primary" data-s="add" style="flex:none">Add</button></div>
+    <div class="chips small-chips">${known.map(n => `<button class="chip" data-s="pick" data-n="${esc(n)}">${esc(n)}</button>`).join('')}</div>`);
+  const add = async n => {
+    n = String(n || '').trim(); if (!n) return;
+    curSession.exercises.push({ name: n, sets: Array.from({ length: 3 }, () => ({ lb: null, reps: null, done: false })) });
+    await saveSession(true); closeSheet(); render();
+  };
+  $('#px-new', sh).addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); add(ev.target.value); } });
+  sh.addEventListener('click', ev => { const b = ev.target.closest('[data-s]'); if (!b) return; add(b.dataset.s === 'add' ? $('#px-new', sh).value : b.dataset.n); });
+}
+function exerciseMenu(xi) {
+  const l = curSession, x = l.exercises[xi];
+  const sh = openSheet(`<h3>${esc(x.name)}</h3><div class="sub">Exercise options</div>
+    <label class="f"><span>Rename</span><input class="inp" id="em-name" value="${esc(x.name)}" maxlength="40"></label>
+    <div class="btn-row">${xi > 0 ? '<button class="btn" data-s="up">↑ Move up</button>' : ''}<button class="btn" data-s="hist">📈 History</button></div>
+    <div class="sheet-actions"><div class="btn-row"><button class="btn danger" data-s="rm" style="flex:0 0 auto">Remove</button><button class="btn primary" data-s="save">Save</button></div></div>`);
+  sh.addEventListener('click', async ev => {
+    const a = ev.target.closest('[data-s]')?.dataset.s; if (!a) return;
+    if (a === 'hist') return liftHistory(x.name);
+    if (a === 'up') [l.exercises[xi - 1], l.exercises[xi]] = [l.exercises[xi], l.exercises[xi - 1]];
+    if (a === 'rm') l.exercises.splice(xi, 1);
+    if (a === 'save') x.name = $('#em-name', sh).value.trim() || x.name;
+    await saveSession(true); closeSheet(); render();
+  });
+}
+async function finishSession() {
+  const l = curSession;
+  // Sets with reps typed in count as done even if ✓ wasn't tapped. Empty sets are dropped.
+  for (const x of l.exercises) {
+    for (const s of x.sets) if (!s.done && s.reps > 0) s.done = true;
+    x.sets = x.sets.filter(s => s.done);
+  }
+  l.exercises = l.exercises.filter(x => x.sets.length);
+  if (!l.exercises.length) { toast('Log at least one set first (or discard the workout).'); return render(); }
+  l.finishedAt = Date.now();
+  await saveSession(true);
+  stopRest();
+  // Personal records
+  const history = await myLifts(l.profileId);
+  const prs = [];
+  for (const x of l.exercises) {
+    const prev = bestSet(exerciseHistory(history, x.name, l.id).flatMap(h => h.sets));
+    const now = bestSet(x.sets);
+    if (prev && now && e1rm(now) > e1rm(prev)) prs.push(`${x.name} ${setText(now)}`);
+  }
+  if (l.workoutId) { const w = await DB.get('workouts', l.workoutId); if (w) await DB.put('workouts', { ...w, lastDone: l.finishedAt }); }
+  const sh = openSheet(`<div class="center"><div style="font-size:56px">${prs.length ? '🏆' : '💪'}</div><h3>Workout done!</h3>
+    <div class="sub">${esc(l.name)} · ${liftSummary(l)}</div></div>
+    ${prs.length ? `<div class="coach"><span>🎉</span><span>New personal best${prs.length > 1 ? 's' : ''}: ${esc(prs.join(', '))}</span></div>` : ''}
+    <div class="sheet-actions"><div class="btn-row">
+      ${l.workoutId ? '' : '<button class="btn" data-s="savePlan">Save as workout</button>'}
+      <button class="btn primary" data-s="ok">Done</button></div></div>`);
+  sh.addEventListener('click', async ev => {
+    const a = ev.target.closest('[data-s]')?.dataset.s; if (!a) return;
+    if (a === 'savePlan') {
+      const w = { id: 'w:' + uid(), profileId: l.profileId, name: l.name, lastDone: l.finishedAt, exercises: l.exercises.map(x => ({ name: x.name, sets: x.sets.length, reps: r0(x.sets[0]?.reps || 10) })) };
+      await DB.put('workouts', w); await DB.put('lifts', { ...l, workoutId: w.id }); toast(`Saved "${l.name}" to My workouts`);
+    }
+    closeSheet(); state.view = 'train'; render();
+  });
+  navigator.vibrate?.([60, 40, 60]);
+}
+async function liftHistory(name) {
+  const hist = exerciseHistory(await myLifts(state.pid), name);
+  const pts = hist.map(h => ({ date: h.date, v: e1rm(bestSet(h.sets)) })).reverse();
+  const best = bestSet(hist.flatMap(h => h.sets));
+  openSheet(`<h3>${esc(name)}</h3><div class="sub">${hist.length} session${hist.length === 1 ? '' : 's'}${best ? ` · Best set ${setText(best)}` : ''}</div>
+    ${pts.length >= 2 ? `${liftChart(pts)}<p class="muted small">Line = estimated one-rep max from your best set each session.</p>` : ''}
+    ${hist.length ? `<div class="list">${hist.slice(0, 30).map(h => `<div class="row" style="cursor:default"><div class="row-main"><div class="row-title">${prettyDate(h.date)}</div>
+      <div class="row-sub" style="white-space:normal">${h.sets.map(setText).join(' · ')}</div></div></div>`).join('')}</div>` : '<p class="muted">No finished sets yet.</p>'}`);
+}
+function liftChart(pts) {
+  const W = 340, H = 150, L = 34, R = 8, T = 10, B = 22;
+  const xs = pts.map(p => dayNum(p.date)), x0 = Math.min(...xs), x1 = Math.max(...xs);
+  const vs = pts.map(p => p.v); const y0 = Math.floor(Math.min(...vs) * 0.95), y1 = Math.ceil(Math.max(...vs) * 1.05) || 1;
+  const X = d => L + (x1 === x0 ? (W - L - R) / 2 : (d - x0) / (x1 - x0) * (W - L - R));
+  const Y = v => T + (1 - (v - y0) / ((y1 - y0) || 1)) * (H - T - B);
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Lift progress">
+    ${[y0, y1].map(v => `<line class="grid" x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}"/><text x="${L - 4}" y="${Y(v) + 3}" text-anchor="end">${r0(v)}</text>`).join('')}
+    <path class="trend" d="${pts.map((p, i) => `${i ? 'L' : 'M'}${X(dayNum(p.date)).toFixed(1)},${Y(p.v).toFixed(1)}`).join('')}"/>
+    ${pts.map(p => `<circle class="dot" cx="${X(dayNum(p.date))}" cy="${Y(p.v)}" r="3"/>`).join('')}
+    <text x="${L}" y="${H - 4}">${shortDate(pts[0].date)}</text><text x="${W - R}" y="${H - 4}" text-anchor="end">${shortDate(pts.at(-1).date)}</text></svg>`;
+}
+
+// ----- Cardio -----
 async function latestWeightLb(pid) {
   const w = (await DB.byProfile('weight', pid)).sort((a, b) => b.ts - a.ts)[0];
   return w?.lb || null;
@@ -923,43 +1302,84 @@ function openWeight(w) {
   });
 }
 
-// ---------- WEEKLY RECAP ----------
-async function viewRecap() {
+// ---------- WEEK (Monday to Sunday, like a spreadsheet) ----------
+async function viewWeek() {
   const p = prof();
-  const end = state.date, start = addDays(end, -6);
-  const [foods, ex, weights, photos, pByDay] = await Promise.all([
-    DB.byRange('foodLog', p.id, start, end), DB.byRange('exercise', p.id, start, end), DB.byProfile('weight', p.id), DB.all('photos'), proteinByDay(p.id)]);
-  const days = Array.from({ length: 7 }, (_, i) => addDays(start, i));
-  const perDay = days.map(d => { const list = foods.filter(e => e.date === d); return { d, logged: list.length > 0, n: sumN(list) }; });
-  const logged = perDay.filter(x => x.logged);
+  const start = weekStart(state.date), end = addDays(start, 6), t = todayStr();
+  const [foods, ex, lifts, weights, photos, pByDay] = await Promise.all([
+    DB.byRange('foodLog', p.id, start, end), DB.byRange('exercise', p.id, start, end), DB.byRange('lifts', p.id, start, end),
+    DB.byProfile('weight', p.id), DB.all('photos'), proteinByDay(p.id)]);
+  const bumpPct = state.settings.bumpPct ?? 50;
+  const days = Array.from({ length: 7 }, (_, i) => addDays(start, i)).map(d => {
+    const list = foods.filter(e => e.date === d);
+    const burned = ex.filter(e => e.date === d).reduce((a, e) => a + (e.calories || 0), 0);
+    const bump = Math.round((burned * bumpPct / 100) / 10) * 10;
+    return { d, logged: list.length > 0, n: sumN(list), budget: p.goals.calMax + bump, min: p.goals.calMin + bump, future: d > t };
+  });
+  // Past days with nothing logged don't count toward the week's budget (they weren't tracked).
+  const counted = days.filter(x => x.logged || x.d >= t);
+  const logged = days.filter(x => x.logged);
+  const totCal = days.reduce((a, x) => a + x.n.cal, 0), totP = days.reduce((a, x) => a + x.n.p, 0);
+  const budget = counted.reduce((a, x) => a + x.budget, 0);
+  const weekLeft = budget - totCal;
+  // Days still to eat this week (today counts until it's over)
+  const daysLeft = days.filter(x => x.d >= t).length;
+  const perDay = daysLeft ? weekLeft / daysLeft : 0;
+  const hitDays = days.filter(x => x.n.p >= p.goals.protein).length;
   const avg = k => logged.length ? logged.reduce((s, x) => s + x.n[k], 0) / logged.length : 0;
-  const hitDays = perDay.filter(x => x.n.p >= p.goals.protein).length;
+
+  const tableRows = days.map(x => {
+    const left = x.budget - x.n.cal;
+    const cls = !x.logged ? '' : x.n.cal > x.budget ? 'bad' : x.n.cal >= x.min ? 'good' : '';
+    return `<div class="wk-row ${x.d === t ? 'now' : ''}" data-act="openDay" data-d="${x.d}">
+      <span class="wk-day">${parseDay(x.d).toLocaleDateString(undefined, { weekday: 'short' })} <span class="muted small">${parseDay(x.d).getDate()}</span></span>
+      <span>${x.logged ? fmt(x.n.cal) : x.future ? '' : '–'}</span>
+      <span class="${x.logged && x.n.p >= p.goals.protein ? 'good' : ''}">${x.logged ? r0(x.n.p) : ''}</span>
+      <span class="${cls}">${x.logged ? (left >= 0 ? fmt(left) : '+' + fmt(-left)) : ''}</span></div>`;
+  }).join('');
+
   const minutes = ex.reduce((s, e) => s + (e.minutes || 0), 0);
   const burned = ex.reduce((s, e) => s + (e.calories || 0), 0);
-  const elev = ex.reduce((s, e) => s + (e.elevFt || 0), 0);
   const series = morningSeries(weights);
   const inWeek = series.filter(x => x.date >= start && x.date <= end);
   const wChange = inWeek.length >= 2 ? inWeek.at(-1).trend - inWeek[0].trend : null;
   const st = streaks(pByDay, p.goals.protein);
+  const doneLifts = lifts.filter(l => l.finishedAt);
+  const sets = doneLifts.reduce((a, l) => a + l.exercises.reduce((b, x) => b + x.sets.filter(s => s.done).length, 0), 0);
   const weekPhotos = photos.filter(ph => ph.profileId === p.id && ph.date >= start && ph.date <= end).sort((a, b) => a.ts - b.ts);
   const thumbs = weekPhotos.map(ph => { const u = URL.createObjectURL(ph.blob); objectUrls.push(u); return `<img class="thumb" style="width:100%;height:auto;aspect-ratio:1" src="${u}" data-act="photo" data-id="${ph.id}" alt="">`; });
-  const calOk = x => x.n.cal >= p.goals.calMin && x.n.cal <= p.goals.calMax + 400;
+  const isThisWeek = start === weekStart(t);
+  const coach = !logged.length ? 'Nothing logged this week yet.'
+    : hitDays >= 5 ? `Strong week, ${p.name}! Protein hit ${hitDays} of 7 days.`
+    : isThisWeek && daysLeft && weekLeft > 0 ? `${fmt(weekLeft)} calories left this week. That's about ${fmt(perDay)} a day.`
+    : `Protein hit ${hitDays} of 7 days. ${hitDays >= 3 ? 'Aim for one more next week.' : 'A protein shake on busy days helps.'}`;
+
   return `
-    <div class="coach"><span>📊</span><span>${hitDays >= 5 ? `Strong week, ${esc(p.name)}! Protein hit ${hitDays} of 7 days.` : hitDays >= 3 ? `Solid week. Protein hit ${hitDays} of 7 days, aim for one more next week.` : logged.length ? `Protein hit ${hitDays} of 7 days. Small wins: try a protein shake on busy days.` : 'Nothing logged this week yet.'}</span></div>
+    <div class="coach"><span>📅</span><span>${esc(coach)}</span></div>
+    <div class="card hero">
+      <div class="row-flex"><div class="grow"><div class="big ${weekLeft < 0 ? 'bad' : ''}">${fmt(Math.abs(weekLeft))}</div>
+        <div class="muted small">${weekLeft < 0 ? 'calories over for the week' : 'calories left this week'} · budget ${fmt(budget)}</div></div>
+        ${isThisWeek && daysLeft && weekLeft > 0 ? `<div class="hero-side"><div class="big2">${fmt(perDay)}</div><div class="muted small">per day left</div></div>` : ''}</div>
+      <div class="spacer"></div>${bar(totCal, budget, totCal > budget ? 'over' : '')}
+    </div>
+    <div class="list wk">
+      <div class="wk-row wk-head"><span>Day</span><span>Cal</span><span>Protein</span><span>Left</span></div>
+      ${tableRows}
+      <div class="wk-row wk-foot"><span>Total</span><span>${fmt(totCal)}</span><span>${fmt(totP)}</span><span class="${weekLeft < 0 ? 'bad' : ''}">${weekLeft >= 0 ? fmt(weekLeft) : '+' + fmt(-weekLeft)}</span></div>
+      <div class="wk-row wk-foot muted"><span>Avg/day</span><span>${fmt(avg('cal'))}</span><span>${r0(avg('p'))}</span><span class="small">${logged.length} day${logged.length === 1 ? '' : 's'} logged</span></div>
+    </div>
+    <p class="muted small center" style="margin-top:-4px">Left = ${fmt(p.goals.calMax)} cal daily max${bumpPct ? ' plus workout bonus' : ''}, minus what you ate. Past days with nothing logged are skipped. Tap a day to see or edit it.</p>
     <div class="stats">
-      <div class="stat"><b>${fmt(avg('cal'))}</b><span>Avg calories / day${logged.length ? ` (${logged.length} days logged)` : ''}</span></div>
-      <div class="stat"><b>${r0(avg('p'))} g</b><span>Avg protein / day</span></div>
-      <div class="stat"><b>${hitDays} / 7</b><span>Days protein goal hit</span></div>
-      <div class="stat"><b>${r0(avg('c'))} g</b><span>Avg carbs / day</span></div>
-      <div class="stat"><b>${fmt(minutes)} min</b><span>Exercise · ${fmt(burned)} cal${elev ? ` · ⛰ ${fmt(elev)} ft` : ''}</span></div>
+      <div class="stat"><b>${hitDays} / 7</b><span>Days protein goal hit (${p.goals.protein} g)</span></div>
+      <div class="stat"><b>${doneLifts.length}</b><span>Workouts · ${sets} sets</span></div>
+      <div class="stat"><b>${fmt(minutes)} min</b><span>Cardio · ${fmt(burned)} cal</span></div>
       <div class="stat"><b>${wChange == null ? '–' : `${wChange > 0 ? '+' : ''}${r1(wChange)} lb`}</b><span>Weight change (morning trend)</span></div>
     </div>
     <div class="card">
       <b>Protein streak 🔥</b>
       <div class="row-flex" style="margin-top:6px"><div class="grow"><div class="big">${st.current}</div><div class="muted small">days in a row</div></div>
         <div style="text-align:right"><div style="font-size:24px;font-weight:800">${st.best}</div><div class="muted small">best ever</div></div></div>
-      <div class="week-dots">${perDay.map(x => `<div><i class="${x.n.p >= p.goals.protein ? 'hit' : x.n.p >= p.goals.protein / 2 ? 'part' : ''}"></i>${parseDay(x.d).toLocaleDateString(undefined, { weekday: 'narrow' })}</div>`).join('')}</div>
-      <p class="muted small">Green = protein goal hit. Calories in range ${perDay.filter(calOk).length} of 7 days.</p>
+      <div class="week-dots">${days.map(x => `<div><i class="${x.n.p >= p.goals.protein ? 'hit' : x.n.p >= p.goals.protein / 2 ? 'part' : ''}"></i>${parseDay(x.d).toLocaleDateString(undefined, { weekday: 'narrow' })}</div>`).join('')}</div>
     </div>
     ${thumbs.length ? `<h2>Meal photos</h2><div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px">${thumbs.join('')}</div>` : ''}
     <div class="spacer"></div><button class="btn block" data-act="go" data-view="family">👨‍👦 Family streaks</button>`;
@@ -969,7 +1389,7 @@ async function viewRecap() {
 async function viewFamily() {
   const t = todayStr(), wkStart = addDays(t, -6);
   const cards = await Promise.all(state.profiles.map(async p => {
-    const [pByDay, logStreak, s, ex] = await Promise.all([proteinByDay(p.id), loggingStreak(p.id), daySummary(p.id, t), DB.byRange('exercise', p.id, wkStart, t)]);
+    const [pByDay, logStreak, s, ex, lifts] = await Promise.all([proteinByDay(p.id), loggingStreak(p.id), daySummary(p.id, t), DB.byRange('exercise', p.id, wkStart, t), DB.byRange('lifts', p.id, wkStart, t)]);
     const st = streaks(pByDay, p.goals.protein);
     const g = goalsFor(p, s.bump);
     const hit7 = Array.from({ length: 7 }, (_, i) => addDays(wkStart, i)).filter(d => (pByDay.get(d) || 0) >= p.goals.protein).length;
@@ -978,7 +1398,7 @@ async function viewFamily() {
       <div class="streak" style="font-size:26px">📝 ${logStreak}</div><div class="lbl">days logging in a row</div>
       <div class="lbl" style="margin-bottom:4px">Today: ${r0(s.t.p)} / ${p.goals.protein} g protein</div>${bar(s.t.p, p.goals.protein, s.t.p >= p.goals.protein ? 'good' : '')}
       <div class="lbl" style="margin:8px 0 4px">${fmt(s.t.cal)} / ${fmt(g.calMax)} cal</div>${bar(s.t.cal, g.calMax, s.t.cal > g.calMax ? 'over' : '')}
-      <div class="lbl" style="margin-top:10px">This week: protein ${hit7}/7 · ${fmt(ex.reduce((a, e) => a + (e.minutes || 0), 0))} min exercise</div>
+      <div class="lbl" style="margin-top:10px">Last 7 days: protein ${hit7}/7 · ${lifts.filter(l => l.finishedAt).length} workouts · ${fmt(ex.reduce((a, e) => a + (e.minutes || 0), 0))} min cardio</div>
     </div>`;
   }));
   const ranked = await Promise.all(state.profiles.map(async p => ({ p, s: streaks(await proteinByDay(p.id), p.goals.protein).current })));
@@ -992,19 +1412,25 @@ async function viewFamily() {
 async function viewMore() {
   const s = state.settings;
   return `
-    <div class="btn-row" style="margin-top:8px"><button class="btn" data-act="go" data-view="recap">📊 Weekly recap</button><button class="btn" data-act="go" data-view="family">👨‍👦 Family</button></div>
+    <div class="btn-row" style="margin-top:8px"><button class="btn" data-act="go" data-view="week">📅 Week</button><button class="btn" data-act="go" data-view="family">👨‍👦 Family</button></div>
     <h2>People & goals</h2>
     <div class="list">${state.profiles.map(p => `<div class="row" data-act="editProfile" data-id="${p.id}"><span style="width:14px;height:14px;border-radius:50%;background:${esc(p.color)}"></span>
-      <div class="row-main"><div class="row-title">${esc(p.name)}</div><div class="row-sub">${fmt(p.goals.calMin)}–${fmt(p.goals.calMax)} cal · ${p.goals.protein} g protein · ≤${p.goals.carbsMax} g carbs · ${p.goals.waterOz} oz water</div></div><span class="muted">›</span></div>`).join('')}
+      <div class="row-main"><div class="row-title">${esc(p.name)}</div><div class="row-sub">${fmt(p.goals.calMin)}–${fmt(p.goals.calMax)} cal · ${p.goals.protein} g protein · ${p.goals.waterOz} oz water</div></div><span class="muted">›</span></div>`).join('')}
       <div class="row" data-act="addProfile"><div class="row-main"><div class="row-title" style="color:var(--accent)">+ Add person</div></div></div></div>
     <h2>Workout calorie bump</h2>
     <div class="card"><p class="small muted" style="margin-top:0">When you log exercise, this share of the calories burned is added to that day's calorie goal.</p>
       <div class="chips">${[0, 25, 50, 75, 100].map(v => `<button class="chip ${s.bumpPct === v ? 'on' : ''}" data-act="bumpPct" data-v="${v}">${v}%</button>`).join('')}</div></div>
-    <h2>Food search</h2>
+    <h2>Rest timer between sets</h2>
+    <div class="card"><div class="chips">${[[0, 'Off'], [60, '1:00'], [90, '1:30'], [120, '2:00'], [180, '3:00']].map(([v, l]) => `<button class="chip ${(s.restSec ?? 90) === v ? 'on' : ''}" data-act="restSec" data-v="${v}">${l}</button>`).join('')}</div></div>
+    <h2>Food search (optional)</h2>
     <div class="card">
-      <label class="f"><span>USDA FoodData Central API key</span><input class="inp" id="usdaKey" value="${esc(s.usdaKey)}" placeholder="Using shared DEMO_KEY" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+      <p class="small muted" style="margin-top:0">Look up foods in the USDA database or scan a barcode, for the times you don't know the numbers. Not needed for everyday logging.</p>
+      <button class="btn block" data-act="go" data-view="food">🔍 Open food search & barcode scanner</button>
+      <details class="small" style="margin-top:12px"><summary class="muted">Search key settings</summary>
+      <label class="f" style="margin-top:8px"><span>USDA FoodData Central API key</span><input class="inp" id="usdaKey" value="${esc(s.usdaKey)}" placeholder="Using shared DEMO_KEY" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
       <button class="btn primary block" data-act="saveKey">Save key</button>
       <p class="small muted">The built-in demo key only allows about 30 searches an hour. A free personal key allows 1,000. <a href="https://fdc.nal.usda.gov/api-key-signup" target="_blank" rel="noopener">Get a free key</a> (name + email, arrives by email in a minute). The key is stored only on this phone.</p>
+      </details>
     </div>
     <h2>Backup & restore</h2>
     <div class="card">
@@ -1012,7 +1438,7 @@ async function viewMore() {
       <button class="btn block" data-act="exportFull">📦 Full backup incl. photos (.json)</button><div class="spacer"></div>
       <button class="btn block" data-act="import">⬆️ Restore from backup (.csv or .json)</button>
       <input type="file" id="importIn" accept=".csv,.json,text/csv,application/json" hidden>
-      <p class="small muted">The CSV opens in Excel or Google Sheets and can restore all your logs, goals and saved foods, but not photos (a spreadsheet can't hold pictures). Use the full backup when switching phones to keep photos too. Restoring merges: nothing already on this phone is deleted.</p>
+      <p class="small muted">The CSV opens in Excel or Google Sheets and can restore all your logs, workouts, goals and saved foods, but not photos (a spreadsheet can't hold pictures). Use the full backup when switching phones to keep photos too. Restoring merges: nothing already on this phone is deleted.</p>
     </div>
     <h2>Install on your phone</h2>
     <div class="card small">
@@ -1021,7 +1447,7 @@ async function viewMore() {
       <b>Android:</b> in Chrome, tap ⋮ then <b>Install app</b> (or Add to Home screen).
       <p class="muted">Your data is saved only on this phone. If you and your son use different phones, each phone keeps its own data. Back up now and then.</p>
     </div>
-    <p class="muted small center">FitTrack v2 · food data from USDA FoodData Central and Open Food Facts</p>`;
+    <p class="muted small center">FitTrack v3 · optional food search uses USDA FoodData Central and Open Food Facts</p>`;
 }
 function openProfile(p = null) {
   const g = p?.goals || { calMin: 2000, calMax: 2500, protein: 120, carbsMax: 250, waterOz: 80 };
@@ -1032,7 +1458,7 @@ function openProfile(p = null) {
     <div class="grid2"><label class="f"><span>Calories min</span><input class="inp" id="pf-calMin" inputmode="numeric" value="${g.calMin}"></label>
       <label class="f"><span>Calories max</span><input class="inp" id="pf-calMax" inputmode="numeric" value="${g.calMax}"></label>
       <label class="f"><span>Protein goal (g)</span><input class="inp" id="pf-protein" inputmode="numeric" value="${g.protein}"></label>
-      <label class="f"><span>Carb limit (g)</span><input class="inp" id="pf-carbsMax" inputmode="numeric" value="${g.carbsMax}"></label>
+      <label class="f"><span>Carb limit (g, food search only)</span><input class="inp" id="pf-carbsMax" inputmode="numeric" value="${g.carbsMax}"></label>
       <label class="f"><span>Water goal (oz)</span><input class="inp" id="pf-waterOz" inputmode="numeric" value="${g.waterOz}"></label></div>
     <div class="chips" style="margin-bottom:8px">${colors.map(c => `<button class="chip" data-s="color" data-c="${c}" style="background:${c};width:44px;${c === color ? 'outline:3px solid var(--text)' : ''}" aria-label="Color"></button>`).join('')}</div>
     <div class="sheet-actions"><div class="btn-row">${p && state.profiles.length > 1 ? `<button class="btn danger" data-s="del" style="flex:0 0 auto">Remove</button>` : ''}<button class="btn primary" data-s="save">Save</button></div></div>`);
@@ -1057,12 +1483,12 @@ function openProfile(p = null) {
 
 // ---------- Backup: CSV + JSON ----------
 const CSV_COLS = ['type', 'id', 'profile', 'date', 'time', 'meal', 'name', 'brand', 'amount', 'unit', 'grams', 'calories', 'protein_g', 'carbs_g', 'fat_g', 'fiber_g', 'sodium_mg',
-  'exercise_type', 'minutes', 'calories_burned', 'avg_hr', 'elevation_ft', 'weight_lb', 'morning', 'water_oz', 'notes', 'restore_data'];
+  'exercise_type', 'minutes', 'calories_burned', 'avg_hr', 'elevation_ft', 'weight_lb', 'morning', 'water_oz', 'lift', 'set', 'reps', 'notes', 'restore_data'];
 const csvCell = v => { const s = v == null ? '' : String(v); return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
 
 async function collectAll() {
   const out = { kv: {} };
-  for (const s of ['profiles', 'foods', ...DB.LOG_STORES]) out[s] = await DB.all(s);
+  for (const s of DB.DATA_STORES) out[s] = await DB.all(s);
   for (const k of await DB.keys('kv')) out.kv[k] = await DB.get('kv', k);
   return out;
 }
@@ -1075,10 +1501,17 @@ async function buildCsv() {
   for (const p of d.profiles) add({ type: 'profile', id: p.id, profile: p.name, calories: `${p.goals.calMin}-${p.goals.calMax}`, protein_g: p.goals.protein, carbs_g: p.goals.carbsMax, water_oz: p.goals.waterOz, restore_data: J(p) });
   for (const [k, v] of Object.entries(d.kv)) add({ type: 'setting', id: k, restore_data: J(v) });
   for (const f of d.foods) add({ type: 'food', id: f.id, name: f.name, brand: f.brand, notes: f.source, amount: 100, unit: 'g', grams: 100, calories: r0(f.per100.cal), protein_g: r1(f.per100.p), carbs_g: r1(f.per100.c), fat_g: r1(f.per100.f), fiber_g: r1(f.per100.fib), sodium_mg: r0(f.per100.na), restore_data: J(f) });
-  for (const e of d.foodLog.sort((a, b) => a.ts - b.ts)) add({ type: 'food_log', id: e.id, profile: pname(e.profileId), date: e.date, time: timeStr(e.ts), meal: e.meal, name: e.name, brand: e.brand, amount: r1(e.qty), unit: e.unit === 'serving' ? (e.servingLabel || 'serving') : 'g', grams: r0(e.grams),
+  for (const e of d.foodLog.sort((a, b) => a.ts - b.ts)) add({ type: 'food_log', id: e.id, profile: pname(e.profileId), date: e.date, time: timeStr(e.ts), meal: e.meal, name: e.name, brand: e.brand, amount: e.per100 ? r1(e.qty) : '', unit: !e.per100 ? 'quick' : e.unit === 'serving' ? (e.servingLabel || 'serving') : 'g', grams: e.per100 ? r0(e.grams) : '',
     calories: r0(e.n.cal), protein_g: r1(e.n.p), carbs_g: r1(e.n.c), fat_g: r1(e.n.f), fiber_g: r1(e.n.fib), sodium_mg: r0(e.n.na), notes: e.photoId ? 'has photo' : '', restore_data: J({ ...e, photoId: null }) });
   for (const e of d.exercise.sort((a, b) => a.ts - b.ts)) add({ type: 'exercise', id: e.id, profile: pname(e.profileId), date: e.date, time: timeStr(e.ts), exercise_type: e.type, minutes: e.minutes, calories_burned: e.calories, avg_hr: e.avgHr, elevation_ft: e.elevFt, notes: e.notes, restore_data: J(e) });
   for (const w of d.weight.sort((a, b) => a.ts - b.ts)) add({ type: 'weight', id: w.id, profile: pname(w.profileId), date: w.date, time: timeStr(w.ts), weight_lb: w.lb, morning: w.morning ? 'yes' : 'no', restore_data: J(w) });
+  for (const w of d.workouts) add({ type: 'workout_plan', id: w.id, profile: pname(w.profileId), name: w.name, notes: w.exercises.map(x => `${x.name} ${x.sets}x${x.reps}`).join('; '), restore_data: J(w) });
+  for (const l of d.lifts.sort((a, b) => a.ts - b.ts)) {
+    add({ type: 'workout', id: l.id, profile: pname(l.profileId), date: l.date, time: timeStr(l.startedAt || l.ts), name: l.name,
+      minutes: l.finishedAt ? Math.round((l.finishedAt - l.startedAt) / 60000) : '', notes: l.finishedAt ? '' : 'in progress', restore_data: J(l) });
+    // One readable row per set (spreadsheet only; restore uses the workout row above)
+    for (const x of l.exercises) x.sets.forEach((st, i) => { if (st.done) add({ type: 'lift_set', profile: pname(l.profileId), date: l.date, name: l.name, lift: x.name, set: i + 1, weight_lb: st.lb, reps: st.reps }); });
+  }
   for (const w of d.water.sort((a, b) => a.ts - b.ts)) add({ type: 'water', id: w.id, profile: pname(w.profileId), date: w.date, time: timeStr(w.ts), water_oz: w.oz, restore_data: J(w) });
   return '﻿' + rows.map(r => r.map(csvCell).join(',')).join('\r\n');
 }
@@ -1100,7 +1533,7 @@ const blobToDataUrl = b => new Promise(res => { const r = new FileReader(); r.on
 async function buildJson() {
   const d = await collectAll();
   d.photos = await Promise.all((await DB.all('photos')).map(async ph => ({ ...ph, blob: undefined, dataUrl: await blobToDataUrl(ph.blob) })));
-  return JSON.stringify({ app: 'fittrack', version: 2, exported: new Date().toISOString(), data: d });
+  return JSON.stringify({ app: 'fittrack', version: 3, exported: new Date().toISOString(), data: d });
 }
 async function saveFile(name, text, mime) {
   const file = new File([text], name, { type: mime });
@@ -1112,13 +1545,13 @@ async function saveFile(name, text, mime) {
 }
 async function restore(file) {
   const text = await file.text();
-  const STORE = { profile: 'profiles', food: 'foods', food_log: 'foodLog', exercise: 'exercise', weight: 'weight', water: 'water' };
+  const STORE = { profile: 'profiles', food: 'foods', food_log: 'foodLog', exercise: 'exercise', weight: 'weight', water: 'water', workout_plan: 'workouts', workout: 'lifts' };
   let n = 0, photos = 0;
   if (text.trim().startsWith('{')) {
     const j = JSON.parse(text);
     if (j.app !== 'fittrack') throw new Error('This is not a FitTrack backup.');
     const d = j.data;
-    for (const s of ['profiles', 'foods', ...DB.LOG_STORES]) for (const r of d[s] || []) { await DB.put(s, r); n++; }
+    for (const s of DB.DATA_STORES) for (const r of d[s] || []) { await DB.put(s, r); n++; }
     for (const [k, v] of Object.entries(d.kv || {})) await DB.put('kv', v, k);
     for (const ph of d.photos || []) { const blob = await (await fetch(ph.dataUrl)).blob(); const { dataUrl, ...rest } = ph; await DB.put('photos', { ...rest, blob }); photos++; }
   } else {
@@ -1174,23 +1607,24 @@ window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); instal
 
 const ACTIONS = {
   profile: b => { setProfile(b.dataset.id); render(); },
-  day: b => { const step = state.view === 'recap' ? 7 : 1; const d = addDays(state.date, step * +b.dataset.d); state.date = d > todayStr() ? todayStr() : d; render(); },
+  day: b => { const step = ['week', 'recap'].includes(state.view) ? 7 : 1; const d = addDays(state.date, step * +b.dataset.d); state.date = d > todayStr() ? todayStr() : d; render(); },
   today: () => { state.date = todayStr(); render(); },
+  openDay: b => { if (b.dataset.d > todayStr()) return; state.date = b.dataset.d; state.view = 'today'; window.scrollTo(0, 0); render(); },
   go: b => { state.view = b.dataset.view; window.scrollTo(0, 0); render(); },
   closeSheet: () => closeSheet(),
   quickMenu: () => {
     const sh = openSheet(`<h3>Add</h3><div class="sub">${esc(prof().name)} · ${prettyDate(state.date)}</div><div class="menu-grid">
-      <button data-s="food"><span>🔍</span>Search food</button><button data-s="scan"><span>▥</span>Scan barcode</button>
-      <button data-s="ex"><span>🥾</span>Exercise</button><button data-s="weight"><span>⚖️</span>Weight</button>
-      <button data-s="water"><span>💧</span>+16 oz water</button><button data-s="custom"><span>✏️</span>Custom food</button></div>`);
+      <button data-s="food"><span>🍽️</span>Calories & protein</button><button data-s="lift"><span>🏋️</span>Start workout</button>
+      <button data-s="ex"><span>🥾</span>Cardio</button><button data-s="weight"><span>⚖️</span>Weight</button>
+      <button data-s="water"><span>💧</span>+16 oz water</button><button data-s="week"><span>📅</span>This week</button></div>`);
     sh.addEventListener('click', async ev => {
       const a = ev.target.closest('[data-s]')?.dataset.s; if (!a) return;
-      if (a === 'food') { closeSheet(); state.view = 'food'; state.q = ''; await render(); $('#q')?.focus(); }
-      if (a === 'scan') openScanner();
+      if (a === 'food') { closeSheet(); state.view = 'today'; await render(); window.scrollTo(0, 0); $('#qa-cal')?.focus(); }
+      if (a === 'lift') { closeSheet(); state.view = 'train'; window.scrollTo(0, 0); render(); }
       if (a === 'ex') openExercise();
       if (a === 'weight') { closeSheet(); state.view = 'weight'; await render(); $('#w-in')?.focus(); }
       if (a === 'water') { closeSheet(); ACTIONS.water({ dataset: { oz: 16 } }); }
-      if (a === 'custom') openCustomFood();
+      if (a === 'week') { closeSheet(); state.view = 'week'; window.scrollTo(0, 0); render(); }
     });
   },
   foodTab: b => { state.foodTab = b.dataset.tab; refreshFoodBody(); },
@@ -1199,7 +1633,8 @@ const ACTIONS = {
   scan: () => openScanner(),
   newFood: () => openCustomFood(),
   newRecipe: () => openRecipe(),
-  editEntry: async b => { const e = await DB.get('foodLog', b.dataset.id); if (e) openAmount({ ...foodFromEntry(e) }, { entry: e }); },
+  editEntry: async b => { const e = await DB.get('foodLog', b.dataset.id); if (!e) return; if (!e.per100) openQuickEntry(e); else openAmount({ ...foodFromEntry(e) }, { entry: e }); },
+  chipLog: b => addQuickEntry(b.dataset.name, num(b.dataset.cal), num(b.dataset.p)),
   water: async b => {
     const w = { id: uid(), profileId: state.pid, date: state.date, ts: Date.now(), oz: +b.dataset.oz };
     await DB.put('water', w); toast(`+${w.oz} oz water`, async () => { await DB.del('water', w.id); render(); }); render();
@@ -1209,6 +1644,25 @@ const ACTIONS = {
     if (list[0]) { await DB.del('water', list[0].id); toast(`Removed ${list[0].oz} oz`); render(); }
   },
   newExercise: () => openExercise(),
+  newPlan: () => openPlan(),
+  editPlan: async b => { const w = await DB.get('workouts', b.dataset.id); if (w) openPlan(w); },
+  startPlan: async b => { const w = await DB.get('workouts', b.dataset.id); if (w) startWorkout(w); },
+  startEmpty: () => startWorkout(),
+  starterPlans: () => addStarterPlans(),
+  openSession: b => openSession(b.dataset.id),
+  setDone: b => toggleSetDone(+b.dataset.x, +b.dataset.si),
+  addSet: async b => { const x = curSession.exercises[+b.dataset.x]; x.sets.push({ lb: null, reps: null, done: false }); await saveSession(true); render(); },
+  rmSet: async b => { const x = curSession.exercises[+b.dataset.x]; if (x.sets.length > 1) x.sets.pop(); await saveSession(true); render(); },
+  addExercise: () => pickExercise(),
+  exMenu: b => exerciseMenu(+b.dataset.x),
+  finishSession: () => finishSession(),
+  deleteSession: async () => {
+    const l = curSession; if (!l) return;
+    if (!confirm(l.finishedAt ? 'Delete this workout from your history?' : 'Discard this workout?')) return;
+    clearTimeout(saveTimer); await DB.del('lifts', l.id); stopRest(); curSession = null; state.view = 'train'; render();
+    toast(l.finishedAt ? 'Workout deleted' : 'Workout discarded', async () => { await DB.put('lifts', l); render(); });
+  },
+  liftHistory: b => liftHistory(b.dataset.name),
   editExercise: async b => { const e = await DB.get('exercise', b.dataset.id); if (e) openExercise(e); },
   againExercise: async b => { const e = await DB.get('exercise', b.dataset.id); if (e) openExercise(e, { copy: true }); },
   wStep: b => { const i = $('#w-in'); i.value = r1(num(i.value) + num(b.dataset.d)); },
@@ -1223,6 +1677,7 @@ const ACTIONS = {
   photo: async b => { const ph = await DB.get('photos', b.dataset.id); viewPhoto(ph?.blob); },
   editProfile: b => openProfile(state.profiles.find(p => p.id === b.dataset.id)),
   addProfile: () => openProfile(),
+  restSec: async b => { state.settings.restSec = +b.dataset.v; await DB.put('kv', state.settings, 'settings'); render(); },
   bumpPct: async b => { state.settings.bumpPct = +b.dataset.v; await DB.put('kv', state.settings, 'settings'); render(); },
   saveKey: async () => { state.settings.usdaKey = $('#usdaKey').value.trim(); usdaCache.clear(); await DB.put('kv', state.settings, 'settings'); toast(state.settings.usdaKey ? 'Key saved' : 'Using the demo key'); },
   exportCsv: async () => saveFile(`fittrack-${todayStr()}.csv`, await buildCsv(), 'text/csv'),

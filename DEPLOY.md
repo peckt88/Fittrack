@@ -11,13 +11,13 @@ When you're done you'll have a link like `https://YOUR-NAME.github.io/fittrack/`
 | File / folder | What it does |
 |---|---|
 | `index.html` | The page itself |
-| `app.js` | All the app logic (screens, food search, coach line, recap, backups…) |
+| `app.js` | All the app logic (quick calorie/protein log, week totals, workouts, weight, water, backups, optional food search…) |
 | `db.js` | Saves data on the phone (IndexedDB) |
 | `styles.css` | The look |
 | `sw.js` | Makes it open fast and work offline |
 | `manifest.webmanifest` | Lets the phone install it like an app |
 | `icons/` | App icons |
-| `vendor/zxing.min.js` | Barcode reader for iPhones (Android uses the built-in one) |
+| `vendor/zxing.min.js` | Barcode reader for the optional food search (iPhones; Android uses the built-in one) |
 | `DEPLOY.md` | This guide (optional to upload) |
 
 Keep the folder structure exactly as it is: `icons` and `vendor` must stay as folders.
@@ -67,15 +67,16 @@ Keep the folder structure exactly as it is: `icons` and `vendor` must stay as fo
 1. Open the link in **Chrome**.
 2. Tap **⋮** (top right), then **Install app** or **Add to Home screen**.
 
-The first time you scan a barcode, the phone asks for camera permission. Tap **Allow**.
 
-## Part 6: Get your free food-search key (2 minutes)
+## Part 6 (optional): Food-search key
 
-The app works right away with a shared demo key, but that only allows about 30 searches an hour. Your own key allows 1,000 an hour and is free.
+You can skip this. Everyday logging is just typing calories and protein on the Today screen. Food search and barcode scanning are an optional extra under **More → Food search**.
+
+The search works right away with a shared demo key, but that only allows about 30 searches an hour. Your own key allows 1,000 an hour and is free.
 
 1. Go to **https://fdc.nal.usda.gov/api-key-signup**.
 2. Enter your name and email. The key arrives by email within a minute or two (a long string of letters and numbers).
-3. In FitTrack, tap **More → Food search**, paste the key, and tap **Save key**.
+3. In FitTrack, tap **More → Food search → Search key settings**, paste the key, and tap **Save key**.
 4. Do the same on your son's phone (the key is saved per phone). You can both use the same key.
 
 ---
@@ -100,7 +101,7 @@ Updating never touches your data. Your logs live on the phone, not on GitHub.
 
 **More → Backup & restore** has three buttons:
 
-- **Download CSV (spreadsheet):** one file with every food, exercise, weight and water entry. It opens in Excel or Google Sheets, and it can also restore everything **except photos**.
+- **Download CSV (spreadsheet):** one file with every food, workout (one row per set), cardio, weight and water entry. It opens in Excel or Google Sheets, and it can also restore everything **except photos**.
 - **Full backup incl. photos (.json):** everything including meal photos. Use this when you switch phones.
 - **Restore from backup:** pick either file. Restoring adds to what's on the phone and doesn't delete anything, so restoring twice is safe.
 
@@ -115,7 +116,7 @@ On iPhone, the download opens the share sheet. Choose **Save to Files** (or AirD
 ## Good to know
 
 - **Each phone has its own data.** If you and your son each use your own phone, each phone keeps its own logs. The Family screen shows both people's streaks for whoever's data is on *that* phone. (Syncing between phones would need a server; that's a good "version 3" idea.)
-- **Works offline** for logging, weight, water and exercise. Food search and barcode lookup need internet.
+- **Works offline** for logging food, workouts, weight and water. Only the optional food search and barcode lookup need internet.
 - **Barcode lookups** use Open Food Facts, a free crowd-sourced database. If a product isn't found, tap **Create custom food**. The barcode is saved, so it scans instantly next time.
 
 ## If something goes wrong
