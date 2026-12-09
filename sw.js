@@ -1,6 +1,6 @@
 // Service worker: makes the app open fast and work offline.
 // Strategy: try the network first (so updates show up right away), fall back to the saved copy when offline.
-const CACHE = 'fittrack-v2';
+const CACHE = 'fittrack-v3';
 const SHELL = ['./', 'index.html', 'styles.css', 'db.js', 'app.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
 

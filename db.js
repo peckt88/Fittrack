@@ -1,8 +1,10 @@
 // Tiny IndexedDB helper. All data stays on this device.
 const DB = (() => {
   const NAME = 'fittrack';
-  const VERSION = 2;
-  const LOG_STORES = ['foodLog', 'exercise', 'weight', 'water'];
+  const VERSION = 3;
+  const LOG_STORES = ['foodLog', 'exercise', 'weight', 'water', 'lifts'];
+  // Every store that holds user data (used by backup and restore).
+  const DATA_STORES = ['profiles', 'foods', 'workouts', ...LOG_STORES];
   let dbp = null;
 
   function open() {
@@ -23,8 +25,10 @@ const DB = (() => {
           }
         }
         if (!has('photos')) db.createObjectStore('photos', { keyPath: 'id' });
+        // v3: workout builder. 'workouts' = saved workout plans, 'lifts' (above) = logged workout sessions.
+        if (!has('workouts')) db.createObjectStore('workouts', { keyPath: 'id' }).createIndex('byProfile', 'profileId');
       };
-      r.onsuccess = () => resolve(r.result);
+      r.onsuccess = () => { const db = r.result; db.onversionchange = () => db.close(); resolve(db); };
       r.onerror = () => reject(r.error);
     });
     return dbp;
@@ -41,7 +45,7 @@ const DB = (() => {
   }
 
   return {
-    LOG_STORES,
+    LOG_STORES, DATA_STORES,
     get: (s, k) => run(s, 'readonly', st => p(st.get(k))),
     put: (s, v, k) => run(s, 'readwrite', st => p(k === undefined ? st.put(v) : st.put(v, k))),
     del: (s, k) => run(s, 'readwrite', st => p(st.delete(k))),
