@@ -272,6 +272,7 @@ async function viewToday() {
     ${chips.length ? `<div class="hscroll qa-chips">${chips.map(c => `<button type="button" class="tile" data-act="chipLog" data-name="${esc(c.name)}" data-cal="${c.cal}" data-p="${c.p}"><b>${esc(c.name)}</b><span>${fmt(c.cal)} cal · ${r0(c.p)} g</span></button>`).join('')}</div>` : ''}
   </form>
   <div class="coach"><span>${ci}</span><span>${esc(ct)}</span></div>
+  ${iosNotInstalled() ? `<div class="card warn-card small"><b>📲 Add FitTrack to your Home Screen</b><br>On iPhone, Safari can erase this app's saved data (food, workouts, weights) if the page isn't opened for a week. The Home Screen app keeps it. Tap the Share button, then <b>Add to Home Screen</b>. Before you switch, use More → Full backup, then restore it in the Home Screen app, because the two keep separate data.</div>` : ''}
 
   <h2>${state.date === todayStr() ? 'Today' : prettyDate(state.date)} · ${fmt(t.cal)} cal · ${r0(t.p)} g protein</h2>
   ${rows.length ? `<div class="list">${rows.join('')}</div>` : `<div class="card empty">Nothing logged ${state.date === todayStr() ? 'yet today' : 'this day'}. Type calories and protein above and tap Add.</div>`}
@@ -292,6 +293,7 @@ afterRender.today = () => {
   cal.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); pr.focus(); } });
   f.addEventListener('submit', e => { e.preventDefault(); quickAdd(); });
 };
+const iosNotInstalled = () => /iPhone|iPad|iPod/.test(navigator.userAgent) && !navigator.standalone && !matchMedia('(display-mode: standalone)').matches;
 const entryName = e => e.name || 'Quick add';
 // "250+180" in a box adds up, handy when copying numbers off two labels.
 const sumExpr = v => String(v || '').split('+').reduce((a, x) => a + num(x), 0);
@@ -879,7 +881,14 @@ const bestSet = sets => sets.reduce((b, s) => (e1rm(s) > e1rm(b || {}) ? s : b),
 
 async function viewTrain() {
   const p = prof();
-  const [plans, lifts, s] = await Promise.all([myWorkouts(p.id), myLifts(p.id), daySummary(p.id, state.date)]);
+  const [plans, lifts, s, allPlans, allLifts] = await Promise.all([myWorkouts(p.id), myLifts(p.id), daySummary(p.id, state.date), DB.all('workouts'), DB.all('lifts')]);
+  // Workouts are saved per person. If this person has none but someone else on this phone does, point it out.
+  const others = state.profiles.filter(o => o.id !== p.id).map(o => ({ o, n: allPlans.filter(w => w.profileId === o.id).length, l: allLifts.filter(l => l.profileId === o.id).length })).filter(x => x.n || x.l);
+  const elsewhere = !plans.length && !lifts.length && others.length ? `<div class="card warn-card">
+      <b>Looking for your workouts?</b>
+      <p class="small" style="margin:6px 0 10px">${others.map(x => `${x.n} workout${x.n === 1 ? '' : 's'}${x.l ? ` and ${x.l} logged session${x.l === 1 ? '' : 's'}` : ''} ${x.n === 1 && !x.l ? 'is' : 'are'} saved under <b>${esc(x.o.name)}</b>`).join('; ')}. Each person's workouts are kept separate (tap the name at the top to switch).</p>
+      <div class="btn-row">${others.map(x => `<button class="btn" data-act="profile" data-id="${x.o.id}">Switch to ${esc(x.o.name)}</button><button class="btn primary" data-act="moveWorkouts" data-from="${x.o.id}">Move to ${esc(p.name)}</button>`).join('')}</div>
+    </div>` : '';
   const active = lifts.find(l => !l.finishedAt);
   const done = lifts.filter(l => l.finishedAt);
   const wk = weekStart(todayStr());
@@ -905,6 +914,7 @@ async function viewTrain() {
     ${active ? `<div class="card resume" data-act="openSession" data-id="${active.id}"><div class="row-flex"><span style="font-size:28px">⏱️</span>
       <div class="grow"><b>${esc(active.name)} in progress</b><div class="muted small">Started ${timeStr(active.startedAt)} · ${liftSummary(active)}</div></div><span class="btn primary" style="height:44px">Resume</span></div></div>` : ''}
     <div class="coach"><span>🏋️</span><span>${thisWeek ? `${thisWeek} workout${thisWeek > 1 ? 's' : ''} done this week. Keep it rolling!` : plans.length ? 'Pick a workout and hit Start.' : 'Build a workout once, then just tap Start each time.'}</span></div>
+    ${elsewhere}
     <h2>My workouts</h2>
     ${plans.length ? `<div class="list">${plans.map(w => `<div class="row" data-act="editPlan" data-id="${w.id}">
       <div class="row-main"><div class="row-title">${esc(w.name)}</div><div class="row-sub">${w.exercises.map(x => esc(x.name)).join(', ') || 'No exercises yet'}</div>
@@ -1447,7 +1457,7 @@ async function viewMore() {
       <b>Android:</b> in Chrome, tap ⋮ then <b>Install app</b> (or Add to Home screen).
       <p class="muted">Your data is saved only on this phone. If you and your son use different phones, each phone keeps its own data. Back up now and then.</p>
     </div>
-    <p class="muted small center">FitTrack v3 · optional food search uses USDA FoodData Central and Open Food Facts</p>`;
+    <p class="muted small center">FitTrack v3.1 · optional food search uses USDA FoodData Central and Open Food Facts</p>`;
 }
 function openProfile(p = null) {
   const g = p?.goals || { calMin: 2000, calMax: 2500, protein: 120, carbsMax: 250, waterOz: 80 };
@@ -1649,6 +1659,14 @@ const ACTIONS = {
   startPlan: async b => { const w = await DB.get('workouts', b.dataset.id); if (w) startWorkout(w); },
   startEmpty: () => startWorkout(),
   starterPlans: () => addStarterPlans(),
+  moveWorkouts: async b => {
+    const from = b.dataset.from, to = state.pid;
+    const [plans, lifts] = await Promise.all([DB.all('workouts'), DB.byProfile('lifts', from)]);
+    let n = 0;
+    for (const w of plans.filter(w => w.profileId === from)) { await DB.put('workouts', { ...w, profileId: to }); n++; }
+    for (const l of lifts) await DB.put('lifts', { ...l, profileId: to });
+    toast(`Moved ${n} workout${n === 1 ? '' : 's'} to ${prof().name}`); render();
+  },
   openSession: b => openSession(b.dataset.id),
   setDone: b => toggleSetDone(+b.dataset.x, +b.dataset.si),
   addSet: async b => { const x = curSession.exercises[+b.dataset.x]; x.sets.push({ lb: null, reps: null, done: false }); await saveSession(true); render(); },
