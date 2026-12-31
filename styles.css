@@ -194,6 +194,20 @@ label.f > span { display: block; font-size: 13px; color: var(--muted); margin-bo
 .wk-foot { background: var(--chip); font-weight: 800; cursor: default; }
 .wk-foot.muted { font-weight: 600; border-top: 0; padding-top: 0; }
 
+/* Training plan */
+.plan-card .grow { cursor: pointer; } .plan-ico { font-size: 32px; }
+.deload { background: color-mix(in srgb, var(--warn) 20%, var(--card)); border-radius: 12px; padding: 10px 12px; margin-top: 12px; font-weight: 700; font-size: 14px; }
+.card.deload { margin: 0 0 12px; }
+.plan-now { background: var(--accent-2); } .plan-day { width: 40px; font-weight: 700; color: var(--muted); flex: none; }
+.row-title.wrap { white-space: normal; }
+.demo { display: inline-flex; align-items: center; height: 44px; padding: 0 12px; border-radius: 12px; background: var(--chip); font-weight: 700; font-size: 14px; text-decoration: none; white-space: nowrap; flex: none; }
+.step-up { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; } .step-up .chip { font-size: 14px; }
+.easy { display: flex; align-items: center; width: 100%; text-align: left; font-weight: 700; background: var(--card); border: 2px solid var(--line); border-radius: var(--radius); padding: 12px 16px; margin-bottom: 12px; }
+.easy .small { color: var(--muted); font-weight: 500; }
+.easy i { width: 52px; height: 32px; border-radius: 999px; background: var(--chip); position: relative; flex: none; }
+.easy i::after { content: ""; position: absolute; top: 4px; left: 4px; width: 24px; height: 24px; border-radius: 50%; background: var(--muted); transition: transform .15s; }
+.easy.on { border-color: var(--good); } .easy.on i { background: var(--good); } .easy.on i::after { background: #fff; transform: translateX(20px); }
+
 /* v3: workouts */
 .resume { border: 2px solid var(--accent); cursor: pointer; }
 .btn.start { height: 44px; padding: 0 16px; flex: none; }
