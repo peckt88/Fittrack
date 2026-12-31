@@ -93,6 +93,12 @@ Whenever you get new versions of any files:
 5. Wait 1–2 minutes. You can watch progress under the **Actions** tab (green check = live).
 6. On each phone, close FitTrack completely and open it again. The app always checks for the newest version when you're online, so you'll see the update on the next open. If it still looks old, open it once more.
 
+**If the update is a pull request** (Claude made the change on GitHub for you), there is nothing to upload:
+
+1. Open the pull request link.
+2. Scroll to the bottom and click **Merge pull request**, then **Confirm merge**.
+3. Wait 1–2 minutes, then do step 6 above on each phone.
+
 Updating never touches your data. Your logs live on the phone, not on GitHub.
 
 ---
